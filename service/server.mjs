@@ -10,7 +10,6 @@
 // Usage: node server.mjs <config.json>
 import {createServer} from "node:http";
 import {spawn} from "node:child_process";
-import {MARKUP_PROBE} from "./markup-probe.mjs";
 import {mkdtempSync, rmSync, readFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join, dirname} from "node:path";
@@ -132,7 +131,7 @@ class BrowserSession {
   // Readiness does not depend on which OMD page is on screen: while the user browses omd.pt,
   // fetch the account URL in-page (their own session, the same bytes the proof will request)
   // and test the pinned regex. Runs on every page load and every 4 s (logins via JS/AJAX don't
-  // always fire a load). Only a state name and fixed yes/no flags leave the browser.
+  // always fire a load). Only a fixed state name leaves the browser.
   async checkReady() {
     if (this.state !== "browsing" || this.checking) return;
     this.checking = true;
@@ -146,32 +145,14 @@ class BrowserSession {
         const samePath = F.origin === A.origin && strip(F.pathname) === strip(A.pathname);
         if (r.ok && samePath && new RegExp(${rx}).test(raw)) return "ready";
         if (raw.includes("omd-loginform") || /type=["']?password/i.test(raw) && !samePath) return "login";
-        return {state: "account", flags: {
-          status2xx: r.ok, redirected: r.redirected, samePath, finalSegments: F.pathname.split("/").filter(Boolean).length, finalHasQuery: F.search.length > 1,
-          passwordField: /type=["']?password/i.test(raw),
-          rawLabelUtf8: raw.includes("Cédula profissional nº"), rawLabelEntities: /C&eacute;dula|n&ordm;|n&#186;|C&#233;dula/.test(raw),
-          rawNbspAfterLabel: /nº(&nbsp;|\\u00a0|&#160;)\\d/.test(raw), rawCedSpanClass: raw.includes('class="d-block d-md-inline-block">C'),
-          rawLabelAnyCase: /c(é|&eacute;|e)dula\\s+profissional/i.test(raw), associado: /associad[oa]/i.test(raw),
-          domMatch: new RegExp(${rx}).test(document.documentElement.outerHTML), rawLong: raw.length > 5000 }};
-      } catch (e) { return {state: "error", flags: {name: String(e && e.name)}}; } })()`}, this.sid);
-      const st = typeof result?.value === "string" ? result.value : result?.value?.state || "none";
+        return "account";
+      } catch { return "error"; } })()`}, this.sid);
+      const st = ["ready", "login", "account", "other", "error"].includes(result?.value) ? result.value : "none";
       const changed = st !== this.lastPageState;
-      if (changed) { this.lastPageState = st; console.error("page state:", st); } // state name only
+      if (changed) { this.lastPageState = st; console.error("page state:", st); }
       if (st === "ready" && this.state === "browsing") return await this.finish();
-      if (st === "account" || st === "error") {
-        const f = result.value.flags || {}, line = Object.entries(f).map(([k, v]) => k + "=" + (typeof v === "boolean" ? (v ? 1 : 0) : String(v).replace(/[^A-Za-z0-9]/g, "").slice(0, 20))).join(" ");
-        if (line !== this.lastDiag && (this.diagCount = (this.diagCount || 0) + 1) <= 4) { this.lastDiag = line; console.error("account page not ready:", line); }
-        if (st === "account" && changed) {
-          this.emit("status", "Sessão iniciada, mas a página de conta da OMD não tem o formato esperado. Avise o administrador do fórum.");
-          if (!this.probed) { this.probed = true;
-            // Same sanitized shape report the owner ran by hand (no words, digits -> 9, no values).
-            try {
-              const {result: pr} = await this.cdp("Runtime.evaluate", {expression: MARKUP_PROBE, awaitPromise: true, returnByValue: true}, this.sid);
-              if (typeof pr?.value === "string" && !/[0-8@]/.test(JSON.stringify(JSON.parse(pr.value).markup_windows).replace(/<[^>]*>/g, ""))) console.error("markup probe:", pr.value.slice(0, 4000));
-              else console.error("markup probe: unavailable");
-            } catch { console.error("markup probe: failed"); }
-          }
-        }
+      if (st === "account" && changed) {
+        this.emit("status", "Sessão iniciada, mas a página de conta da OMD não tem o formato esperado. Avise o administrador do fórum.");
       }
     } catch { /* navigation in progress: next tick retries */ } finally { this.checking = false; }
   }
