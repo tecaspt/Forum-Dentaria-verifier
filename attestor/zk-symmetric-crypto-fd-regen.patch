@@ -1,0 +1,29 @@
+diff --git a/gnark/libraries/prover/impl/library.go b/gnark/libraries/prover/impl/library.go
+index 23a0935..2fdf326 100644
+--- a/gnark/libraries/prover/impl/library.go
++++ b/gnark/libraries/prover/impl/library.go
+@@ -49,18 +49,18 @@ var provers = map[string]*ProverParams{
+ 		Prover:      &AESProver{},
+ 	},
+ 	"chacha20-toprf": {
+-		KeyHash:     "94890204952ab6ed567c89bfd2fdbaae641a2053209782ab3e76b62e5b36263e",
+-		CircuitHash: "c89d658071cfa79df85264ff5dc729bd0867456fe7dc320240a23d4621e89c73",
++		KeyHash:     "1b3e6e105b7b2c0bce408434ac7a7a8655cc912f7e1bfde484d6bd9f5f439161",
++		CircuitHash: "c81a260e3470a50731f67d8918722050d8c88694f61bfde868e42139fed2787c",
+ 		Prover:      &ChaChaOPRFProver{},
+ 	},
+ 	"aes-128-ctr-toprf": {
+-		KeyHash:     "38dcc4bef71b85a8d02ef628d73259c67879f04c2b0e6cc359212c088cc7c736",
+-		CircuitHash: "827d5a963f8fba81c1c46f42a3925270e8cf06a69144b948af369d8c52054ad4",
++		KeyHash:     "5185530c24ede793af86bbfae4880859de185f8c1c9d704d054bc35fcc4d1e0a",
++		CircuitHash: "c5598687806f7479be2289e3bed9628ccca485144640614b861eb8bf158af368",
+ 		Prover:      &AESOPRFProver{},
+ 	},
+ 	"aes-256-ctr-toprf": {
+-		KeyHash:     "50f9c857888dcc28b992036e458ae022079c2fc9be39284d581ea39636011b8f",
+-		CircuitHash: "26e6f063071523531e10787f0303703c9b165f16fadead2ac629d1d98d15ac8d",
++		KeyHash:     "7a4730945a53b23b2fa87a74500000a576b2c010a430ee001f925686086161f0",
++		CircuitHash: "da90606880ce5e3d191661d873aa28c645fd05b3d1b44df50ff0dfb3fafd3212",
+ 		Prover:      &AESOPRFProver{},
+ 	},
+ }

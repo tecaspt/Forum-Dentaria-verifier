@@ -1,0 +1,30 @@
+{
+  "_comment": "Configuração de uma cópia do verificador no computador do sócio (FDV_SELF_HOSTED=1 é equivalente a \"selfHosted\": true). Sem segredo de ligação nem chave de assinatura: o serviço autentica-se no atestor com o código que o sócio cola. Os campos startUrl/accountUrl/matchRegex/redactionRegex são a política fixada do fórum (ops/verification/omd-regex.json) e têm de coincidir exactamente; trocá-los faz a prova ser recusada.",
+  "selfHosted": true,
+  "host": "127.0.0.1",
+  "port": 8443,
+  "insecureCookies": true,
+  "forums": [
+    "https://<forum origin>"
+  ],
+  "startUrl": "https://www.omd.pt/conta/",
+  "accountUrl": "https://www.omd.pt/conta/resumo/",
+  "_params": "startUrl (onde o navegador abre, o início de sessão) e accountUrl (a página que contém a linha da cédula e onde a prova é pedida) têm de coincidir com os que o fórum usa para o serviço alojado: vê-los em ops/staging/update-private-test.sh, que os deriva de ops/verification/omd-regex.json. As expressões abaixo são cópia exacta dessa política: o matchRegex é aplicado ao texto UTF-8 e o redactionRegex aos bytes (UTF-8 como \\u00XX).",
+  "allowedHosts": [
+    "www.omd.pt",
+    "omd.pt",
+    "autenticacao.gov.pt",
+    "www.autenticacao.gov.pt",
+    "www.google.com",
+    "www.recaptcha.net",
+    "challenges.cloudflare.com"
+  ],
+  "purpose": "fd-enroll-v1",
+  "attestorUrl": "wss://<attestor host>:<porta>/ws",
+  "matchRegex": "<span class=\"d-none d-md-inline-block separator\">[^<]{1,16}</span>\\s*<span class=\"d-block d-md-inline-block\">Cédula profissional nº (?<cedula>\\d{1,6})</span>\\s*</div>",
+  "redactionRegex": "<span class=\"d-none d-md-inline-block separator\">[^<]{1,16}</span>\\s*<span class=\"d-block d-md-inline-block\">C\\u00c3\\u00a9dula profissional n\\u00c2\\u00ba (?<cedula>\\d{1,6})</span>\\s*</div>",
+  "attestorCore": "/caminho/para/attestor-core",
+  "chromium": "/usr/bin/chromium",
+  "maxSessions": 1,
+  "sessionTtlS": 600
+}

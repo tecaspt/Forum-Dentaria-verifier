@@ -1,0 +1,1383 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?Q?F=C3=B3rum_Dent=C3=A1ria?= <verificador@forum-dentaria.invalid>
+Date: Sun, 1 Nov 2026 19:56:43 +0000
+Subject: [PATCH 1/4] fd-security: bind TOPRF ranges to redaction regex, sign
+ full nullifier, gate toprf RPC
+
+B1: the attestor now verifies WHICH bytes were OPRF-hashed. verifyZkPacket
+exports each verified TOPRF range plus the full output; ranges travel on the
+decrypted transcript (oprfRanges) to the http provider, where
+providers/http/oprf-binding.ts re-runs each hashed responseRedactions regex
+on the attestor's view (hashed ranges filled with placeholders) and requires
+the single named capture group to span exactly one hashed range, the rest of
+the match to be revealed, and every range to be bound exactly once.
+Hash modes are allow-listed (default "oprf" only; ALLOWED_OPRF_HASH_MODES),
+oprf-raw markers are refused before server-side OPRF.
+
+B2: the full 32-byte OPRF output is put into context.oprfNullifiers
+{ <group>: <64 hex> } (covered by identifier + signature); client-supplied
+oprfNullifiers / extractedParameters are dropped first.
+
+B3: toprf RPC requires a verified init AuthenticationRequest by default
+(TOPRF_REQUIRE_AUTH=0 restores upstream) and is rate limited per connection
+and per auth user id (TOPRF_RATE_LIMIT_MAX / TOPRF_RATE_LIMIT_WINDOW_S).
+
+Local PoC patch only, not upstreamed.
+
+---
+ src/providers/http/index.ts                   |  41 ++-
+ src/providers/http/oprf-binding.ts            | 323 ++++++++++++++++++
+ src/server/handlers/toprf.ts                  |  82 ++++-
+ .../utils/assert-valid-claim-request.ts       |  68 +++-
+ src/server/utils/oprf-policy.ts               |  30 ++
+ src/tests/oprf-binding.test.ts                | 121 +++++++
+ src/types/general.ts                          |  20 ++
+ src/types/providers.ts                        |  11 +-
+ src/types/tunnel.ts                           |   3 +
+ src/utils/generics.ts                         |  19 +-
+ src/utils/zk.ts                               |  18 +-
+ 11 files changed, 724 insertions(+), 12 deletions(-)
+ create mode 100644 src/providers/http/oprf-binding.ts
+ create mode 100644 src/server/utils/oprf-policy.ts
+ create mode 100644 src/tests/oprf-binding.test.ts
+
+diff --git a/src/providers/http/index.ts b/src/providers/http/index.ts
+index fe87de1..e3d1dbf 100644
+--- a/src/providers/http/index.ts
++++ b/src/providers/http/index.ts
+@@ -4,6 +4,7 @@ import { encodeBase64 } from 'ethers'
+ 
+ import { DEFAULT_HTTPS_PORT, RECLAIM_USER_AGENT } from '#src/config/index.ts'
+ import { AttestorVersion } from '#src/proto/api.ts'
++import { verifyOprfBinding } from '#src/providers/http/oprf-binding.ts'
+ import {
+ 	buildHeaders,
+ 	convertResponsePosToAbsolutePos,
+@@ -299,7 +300,7 @@ const HTTP_PROVIDER: Provider<'http'> = {
+ 
+ 		return redactions
+ 	},
+-	assertValidProviderReceipt({ clientVersion, receipt, params: paramsAny, logger, ctx }) {
++	assertValidProviderReceipt({ clientVersion, receipt, params: paramsAny, logger, ctx, enforceOprfBinding }) {
+ 		logTranscript()
+ 		let extractedParams: { [_: string]: string } = {}
+ 		const secretParams = ('secretParams' in paramsAny)
+@@ -350,8 +351,9 @@ const HTTP_PROVIDER: Provider<'http'> = {
+ 			throw new Error(`Connection header must be "close", got "${connectionHeader}"`)
+ 		}
+ 
+-		const allServerBlocks = receipt
++		const allServerEntries = receipt
+ 			.filter(s => s.sender === 'server')
++		const allServerBlocks = allServerEntries
+ 			.map((r) => r.message)
+ 		// drop leading fully-redacted (handshake) blocks so the response starts
+ 		// at the status line, but keep redacted body records so chunked byte
+@@ -361,6 +363,15 @@ const HTTP_PROVIDER: Provider<'http'> = {
+ 		const serverBlocks = firstRealIdx === -1
+ 			? []
+ 			: allServerBlocks.slice(firstRealIdx)
++		const serverEntries = firstRealIdx === -1
++			? []
++			: allServerEntries.slice(firstRealIdx)
++		const droppedWithOprf = allServerEntries
++			.slice(0, firstRealIdx === -1 ? undefined : firstRealIdx)
++			.some(e => e.oprfRanges?.length)
++		if(droppedWithOprf) {
++			throw new Error('OPRF binding: hashed range in a fully redacted record')
++		}
+ 		const response = concatArrays(...serverBlocks)
+ 
+ 		let bodyStart: number
+@@ -411,6 +422,25 @@ const HTTP_PROVIDER: Provider<'http'> = {
+ 		}
+ 
+ 
++		let oprfNullifiers: { [group: string]: string } | undefined
++		if(enforceOprfBinding) {
++			const isChunked = /transfer-encoding:\s*chunked/i.test(headersText)
++			if(!shouldRevealCrlf(ctx) || (isChunked && !shouldRevealChunkFraming(clientVersion))) {
++				const hasOprf = (params.responseRedactions || []).some(r => r.hash)
++					|| serverEntries.some(e => e.oprfRanges?.length)
++				if(hasOprf) {
++					throw new Error('OPRF binding: client version too old for verifiable OPRF redactions')
++				}
++			} else {
++				oprfNullifiers = verifyOprfBinding({
++					serverBlocks: serverEntries,
++					bodyStart,
++					isChunked,
++					responseRedactions: params.responseRedactions,
++				})
++			}
++		}
++
+ 		let body: Uint8Array = response.slice(bodyStart)
+ 		if(shouldRevealChunkFraming(clientVersion)) {
+ 			//dechunk the body so matches see contiguous content; redaction
+@@ -508,7 +538,12 @@ const HTTP_PROVIDER: Provider<'http'> = {
+ 
+ 		}
+ 
+-		return { extractedParameters: extractedParams }
++		return {
++			extractedParameters: extractedParams,
++			...(oprfNullifiers && Object.keys(oprfNullifiers).length
++				? { oprfNullifiers }
++				: {}),
++		}
+ 
+ 		function logTranscript() {
+ 			const clientMsgs = receipt.filter(s => s.sender === 'client').map(m => m.message)
+diff --git a/src/providers/http/oprf-binding.ts b/src/providers/http/oprf-binding.ts
+new file mode 100644
+index 0000000..27906e7
+--- /dev/null
++++ b/src/providers/http/oprf-binding.ts
+@@ -0,0 +1,323 @@
++/**
++ * Attestor-side binding of client-side TOPRF ("oprf") hashed ranges to the
++ * hashed `responseRedactions[].regex` capture group.
++ *
++ * Problem: the TOPRF ZK proof shows that *some* ciphertext bytes were hashed
++ * into the given OPRF output, but the choice of *which* bytes is made by the
++ * client (getResponseRedactions runs client-side only). A client could hash a
++ * shifted/shrunk range (e.g. "4321" of "54321") and obtain a different, still
++ * valid nullifier for the same identity.
++ *
++ * Check: using only what the attestor sees (revealed bytes, '*' for redacted
++ * bytes), every hashed range is replaced by placeholder characters and the
++ * redaction regex is run on the reconstructed body exactly as the client
++ * would (latin1 "binary" string of the de-chunked body, first match). The
++ * span of the regex's single named capture group must be *exactly* one of the
++ * hashed ranges, all other bytes of the regex match must be revealed (no '*'),
++ * and every hashed range must be bound to exactly one hashed redaction.
++ * A shifted range leaves a redacted ('*') or revealed digit inside the
++ * group span, so the span no longer equals the hashed range -> rejected.
++ */
++import { concatenateUint8Arrays, uint8ArrayToBinaryStr } from '@reclaimprotocol/tls'
++
++import type { ArraySlice, Transcript } from '#src/types/index.ts'
++import { AttestorError } from '#src/utils/error.ts'
++import { strToUint8Array } from '#src/utils/generics.ts'
++import { makeHttpResponseParser } from '#src/utils/http-parser.ts'
++import { REDACTION_CHAR_CODE } from '#src/utils/redactions.ts'
++
++/**
++ * placeholder characters tried, in order, to fill hashed ranges. Only one
++ * fill needs to let the capture group span the hashed range exactly.
++ * Literal capture groups: (a) a meta-free literal (e.g. "(?<u>adhiraj)") is
++ * also tried as the fill; (b) by default the client rewrites every occurrence
++ * of the hashed plaintext in the params with the truncated OPRF string
++ * (updateParametersFromOprfData), so the signed regex then contains e.g.
++ * "(?<u>Ab+9xYz)". If a group body equals the transcript text of a hashed
++ * range, the group is matched as that exact (escaped) text in place.
++ * Groups mixing character classes (e.g. "[A-Z]{2}\d{3}") are rejected
++ * (fail closed).
++ */
++const PLACEHOLDERS = ['0', 'a', 'A']
++const REGEX_META = /[\\.[\]()*+?{}|^$]/
++
++const FAKE_CHUNKED_HEADER = 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
++
++type HashedRedaction = {
++	regex?: string
++	xPath?: string
++	jsonPath?: string
++	hash?: string
++}
++
++type AbsRange = { from: number, to: number, nullifier: Uint8Array }
++type BodyRange = AbsRange & { bodyFrom: number, bodyTo: number }
++
++export type VerifyOprfBindingOpts = {
++	/** server application-data blocks, in order, as concatenated into the response */
++	serverBlocks: Transcript<Uint8Array>
++	/** index in the concatenated response where the body starts */
++	bodyStart: number
++	/** whether the body uses (revealed) chunked framing that must be removed */
++	isChunked: boolean
++	responseRedactions: HashedRedaction[] | undefined
++}
++
++/**
++ * @returns full OPRF outputs (lowercase hex, no 0x) keyed by capture-group name
++ */
++export function verifyOprfBinding({
++	serverBlocks,
++	bodyStart,
++	isChunked,
++	responseRedactions,
++}: VerifyOprfBindingOpts): { [group: string]: string } {
++	const hashed = (responseRedactions || []).filter(r => !!r.hash)
++	const absRanges = collectAbsoluteRanges(serverBlocks)
++
++	if(!hashed.length && !absRanges.length) {
++		return {}
++	}
++
++	if(!absRanges.length) {
++		throw invalid('params declare hashed responseRedactions but the transcript has no verified OPRF range')
++	}
++
++	if(!hashed.length) {
++		throw invalid(`transcript has ${absRanges.length} OPRF range(s) but no hashed responseRedaction`)
++	}
++
++	for(const rs of hashed) {
++		if(rs.xPath || rs.jsonPath || !rs.regex) {
++			throw invalid('hashed responseRedactions must use "regex" only (xPath/jsonPath cannot be bound by the attestor)')
++		}
++	}
++
++	const response = concatenateUint8Arrays(serverBlocks.map(b => b.message))
++
++	type Fill = (r: AbsRange) => Uint8Array
++	type RegexFor = (rs: HashedRedaction) => string
++	const asIs: RegexFor = rs => rs.regex!
++	const attempts: [Fill, RegexFor][] = PLACEHOLDERS.map(ph => [
++		r => new Uint8Array(r.to - r.from).fill(ph.charCodeAt(0)),
++		asIs
++	])
++
++	const groupBodies = hashed.map(rs => getGroupBody(rs.regex!))
++	const literals = groupBodies
++		.filter((b): b is string => !!b && !REGEX_META.test(b))
++	if(literals.length) {
++		attempts.push([
++			r => {
++				const lit = literals.find(l => l.length === r.to - r.from)
++				return lit
++					? strToUint8Array(lit)
++					: new Uint8Array(r.to - r.from).fill(PLACEHOLDERS[0].charCodeAt(0))
++			},
++			asIs
++		])
++	}
++
++	const rangeTexts = absRanges
++		.map(r => uint8ArrayToBinaryStr(response.slice(r.from, r.to)))
++	if(groupBodies.some(b => !!b && rangeTexts.includes(b))) {
++		attempts.push([
++			r => response.slice(r.from, r.to),
++			rs => {
++				const body = getGroupBody(rs.regex!)
++				return body && rangeTexts.includes(body)
++					? replaceGroupBody(rs.regex!, escapeRegex(body))
++					: rs.regex!
++			}
++		])
++	}
++
++	let firstErr: Error | undefined
++	for(const [fill, regexFor] of attempts) {
++		try {
++			return tryBind(fill, regexFor)
++		} catch(err) {
++			firstErr ||= err
++		}
++	}
++
++	throw firstErr!
++
++	function tryBind(fill: Fill, regexFor: RegexFor) {
++		const candidate = new Uint8Array(response)
++		for(const r of absRanges) {
++			candidate.set(fill(r), r.from)
++		}
++
++		const { body, ranges } = toBody(candidate, absRanges)
++		const bodyStr = uint8ArrayToBinaryStr(body)
++		const used = new Set<BodyRange>()
++		const out: { [group: string]: string } = {}
++
++		for(const [i, rs] of hashed.entries()) {
++			// same semantics as the client (makeRegex: 'sgi', first match),
++			// plus 'd' for capture-group indices
++			const re = new RegExp(regexFor(rs), 'dsgi')
++			const m = re.exec(bodyStr)
++			if(!m) {
++				throw invalid(`hashed redaction ${i}: regex does not match the revealed transcript with hashed ranges as placeholders`)
++			}
++
++			const names = Object.keys(m.groups || {})
++			if(names.length !== 1) {
++				throw invalid(`hashed redaction ${i}: exactly one named capture group required, got ${names.length}`)
++			}
++
++			const name = names[0]
++			if(name in out) {
++				throw invalid(`duplicate hashed capture group name "${name}"`)
++			}
++
++			const span = m.indices?.groups?.[name]
++			if(!span) {
++				throw invalid(`hashed redaction ${i}: capture group "${name}" did not participate in the match`)
++			}
++
++			const [gs, ge] = span
++			const range = ranges.find(r => r.bodyFrom === gs && r.bodyTo === ge)
++			if(!range || used.has(range)) {
++				const got = ranges.map(r => `[${r.bodyFrom},${r.bodyTo})`).join(' ')
++				throw invalid(
++					`hashed redaction ${i}: OPRF-hashed range does not equal capture group "${name}"`
++					+ ` [${gs},${ge}); hashed ranges in body: ${got}`
++				)
++			}
++
++			// everything else the regex matched must be revealed plaintext
++			const mStart = m.index
++			const mEnd = m.index + m[0].length
++			for(let k = mStart; k < mEnd; k++) {
++				if(k >= gs && k < ge) {
++					continue
++				}
++
++				if(body[k] === REDACTION_CHAR_CODE) {
++					throw invalid(`hashed redaction ${i}: regex match contains redacted bytes outside the hashed group`)
++				}
++			}
++
++			used.add(range)
++			out[name] = Buffer.from(range.nullifier).toString('hex')
++		}
++
++		if(used.size !== ranges.length) {
++			throw invalid(`${ranges.length - used.size} OPRF-hashed range(s) not bound to any hashed redaction regex`)
++		}
++
++		return out
++	}
++
++	function toBody(candidate: Uint8Array, rngs: AbsRange[]) {
++		for(const r of rngs) {
++			if(r.from < bodyStart) {
++				throw invalid('OPRF-hashed range lies outside the response body')
++			}
++		}
++
++		if(!isChunked) {
++			return {
++				body: candidate.slice(bodyStart),
++				ranges: rngs.map(r => ({ ...r, bodyFrom: r.from - bodyStart, bodyTo: r.to - bodyStart }))
++			}
++		}
++
++		const header = strToUint8Array(FAKE_CHUNKED_HEADER)
++		const parser = makeHttpResponseParser()
++		parser.onChunk(concatenateUint8Arrays([header, candidate.slice(bodyStart)]))
++		const chunks: ArraySlice[] = (parser.res.chunks || [])
++			.map(c => ({ fromIndex: c.fromIndex - header.length, toIndex: c.toIndex - header.length }))
++		const ranges = rngs.map(r => {
++			const relFrom = r.from - bodyStart
++			const relTo = r.to - bodyStart
++			let before = 0
++			for(const c of chunks) {
++				if(relFrom >= c.fromIndex && relTo <= c.toIndex) {
++					const bodyFrom = before + (relFrom - c.fromIndex)
++					return { ...r, bodyFrom, bodyTo: bodyFrom + (relTo - relFrom) }
++				}
++
++				before += c.toIndex - c.fromIndex
++			}
++
++			throw invalid('OPRF-hashed range is not inside a single HTTP chunk')
++		})
++
++		return { body: parser.res.body ?? new Uint8Array(), ranges }
++	}
++}
++
++function collectAbsoluteRanges(blocks: Transcript<Uint8Array>) {
++	const out: AbsRange[] = []
++	let offset = 0
++	for(const [i, b] of blocks.entries()) {
++		for(const r of b.oprfRanges || []) {
++			if(r.overshoot) {
++				// cross-record TOPRF: the first part must run to the end of this
++				// block and the rest continues at the start of the next block
++				if(r.fromIndex + r.length !== b.message.length || i + 1 >= blocks.length) {
++					throw invalid('cross-record OPRF range is not contiguous')
++				}
++
++				if(blocks[i + 1].message.length < r.overshoot) {
++					throw invalid('cross-record OPRF range overshoots next record')
++				}
++			}
++
++			const from = offset + r.fromIndex
++			out.push({ from, to: from + r.length + r.overshoot, nullifier: r.nullifier })
++		}
++
++		offset += b.message.length
++	}
++
++	out.sort((a, b) => a.from - b.from)
++	for(let i = 1; i < out.length; i++) {
++		if(out[i].from < out[i - 1].to) {
++			throw invalid('overlapping OPRF-hashed ranges')
++		}
++	}
++
++	return out
++}
++
++/**
++ * source span of the first named capture group, up to the first ')'
++ * (only meaningful for groups without nested parentheses)
++ */
++function getGroupSpan(regex: string) {
++	const m = /\(\?<[A-Za-z_$][\w$]*>/.exec(regex)
++	if(!m) {
++		return
++	}
++
++	const start = m.index + m[0].length
++	const end = regex.indexOf(')', start)
++	if(end <= start) {
++		return
++	}
++
++	return { start, end }
++}
++
++function getGroupBody(regex: string) {
++	const span = getGroupSpan(regex)
++	return span ? regex.slice(span.start, span.end) : undefined
++}
++
++function replaceGroupBody(regex: string, body: string) {
++	const span = getGroupSpan(regex)!
++	return regex.slice(0, span.start) + body + regex.slice(span.end)
++}
++
++function escapeRegex(str: string) {
++	return str.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&')
++}
++
++function invalid(msg: string) {
++	return new AttestorError('ERROR_INVALID_CLAIM', `OPRF binding: ${msg}`)
++}
+diff --git a/src/server/handlers/toprf.ts b/src/server/handlers/toprf.ts
+index b05fcb3..cded580 100644
+--- a/src/server/handlers/toprf.ts
++++ b/src/server/handlers/toprf.ts
+@@ -1,13 +1,29 @@
+ import { getBytes } from 'ethers'
+ 
+-import type { RPCHandler } from '#src/types/index.ts'
++import type { IAttestorServerSocket, RPCHandler } from '#src/types/index.ts'
+ import { getEnvVariable } from '#src/utils/env.ts'
++import { AttestorError } from '#src/utils/error.ts'
++import { unixTimestampSeconds } from '#src/utils/generics.ts'
+ import { getEngineString, makeDefaultOPRFOperator } from '#src/utils/index.ts'
+ 
++/**
++ * The toprf RPC is an OPRF evaluation oracle: anyone who can call it can
++ * compute nullifiers for arbitrary candidate values (dictionary enumeration)
++ * without any TLS session or proof. Hence:
++ * - authentication is required by default (TOPRF_REQUIRE_AUTH, default "1";
++ *   "0" restores the upstream unauthenticated behaviour). Authentication is
++ *   the existing init-time AuthenticationRequest, verified against
++ *   AUTHENTICATION_PUBLIC_KEY.
++ * - calls are rate limited per connection and per authenticated user id:
++ *   at most TOPRF_RATE_LIMIT_MAX (default 5) calls per
++ *   TOPRF_RATE_LIMIT_WINDOW_S (default 60) seconds.
++ */
+ export const toprf: RPCHandler<'toprf'> = async(
+ 	{ maskedData, engine },
+-	{ logger }
++	{ logger, client }
+ ) => {
++	assertToprfAllowed(client)
++
+ 	const PRIVATE_KEY_STR = getEnvVariable('TOPRF_SHARE_PRIVATE_KEY')
+ 	const PUBLIC_KEY_STR = getEnvVariable('TOPRF_SHARE_PUBLIC_KEY')
+ 	if(!PRIVATE_KEY_STR || !PUBLIC_KEY_STR) {
+@@ -22,4 +38,64 @@ export const toprf: RPCHandler<'toprf'> = async(
+ 	const res = await operator.evaluateOPRF(PRIVATE_KEY, maskedData)
+ 
+ 	return { ...res, publicKeyShare: PUBLIC_KEY }
+-}
+\ No newline at end of file
++}
++
++const perConnection = new WeakMap<object, number[]>()
++const perUser = new Map<string, number[]>()
++
++function assertToprfAllowed(client: IAttestorServerSocket) {
++	const auth = client.metadata?.auth?.data
++	if(getEnvVariable('TOPRF_REQUIRE_AUTH') !== '0') {
++		if(!getEnvVariable('AUTHENTICATION_PUBLIC_KEY')) {
++			throw new AttestorError(
++				'ERROR_AUTHENTICATION_FAILED',
++				'toprf requires authentication but AUTHENTICATION_PUBLIC_KEY is not configured'
++			)
++		}
++
++		// auth (if present) was signature-verified in the init handler
++		if(!auth) {
++			throw new AttestorError(
++				'ERROR_AUTHENTICATION_FAILED',
++				'toprf requires an authenticated client'
++			)
++		}
++
++		if(auth.expiresAt < unixTimestampSeconds()) {
++			throw new AttestorError(
++				'ERROR_AUTHENTICATION_FAILED',
++				'Authentication request has expired'
++			)
++		}
++	}
++
++	const max = +(getEnvVariable('TOPRF_RATE_LIMIT_MAX') || 5)
++	const windowMs = 1000 * +(getEnvVariable('TOPRF_RATE_LIMIT_WINDOW_S') || 60)
++	const now = Date.now()
++
++	hit(perConnection.get(client) || [], arr => perConnection.set(client, arr), 'connection')
++	if(auth?.id) {
++		hit(perUser.get(auth.id) || [], arr => perUser.set(auth.id, arr), 'user')
++		// keep the map bounded
++		if(perUser.size > 10_000) {
++			for(const [k, v] of perUser) {
++				if(!v.some(t => t > now - windowMs)) {
++					perUser.delete(k)
++				}
++			}
++		}
++	}
++
++	function hit(arr: number[], save: (a: number[]) => void, scope: string) {
++		const recent = arr.filter(t => t > now - windowMs)
++		if(recent.length >= max) {
++			throw new AttestorError(
++				'ERROR_BAD_REQUEST',
++				`toprf rate limit exceeded (${max} per ${windowMs / 1000}s per ${scope})`
++			)
++		}
++
++		recent.push(now)
++		save(recent)
++	}
++}
+diff --git a/src/server/utils/assert-valid-claim-request.ts b/src/server/utils/assert-valid-claim-request.ts
+index 6beabf3..0fd4386 100644
+--- a/src/server/utils/assert-valid-claim-request.ts
++++ b/src/server/utils/assert-valid-claim-request.ts
+@@ -10,6 +10,7 @@ import type {
+ import { ClaimTunnelRequest, TranscriptMessageSenderType } from '#src/proto/api.ts'
+ import { providers } from '#src/providers/index.ts'
+ import { niceParseJsonObject } from '#src/server/utils/generics.ts'
++import { assertOprfHashModeAllowed } from '#src/server/utils/oprf-policy.ts'
+ import { computeOPRFRaw } from '#src/server/utils/oprf-raw.ts'
+ import { processHandshake } from '#src/server/utils/process-handshake.ts'
+ import { assertValidateProviderParams } from '#src/server/utils/validation.ts'
+@@ -22,6 +23,7 @@ import type {
+ 	ProviderName,
+ 	TCPSocketProperties,
+ 	Transcript,
++	VerifiedOprfRange,
+ } from '#src/types/index.ts'
+ import {
+ 	AttestorError,
+@@ -109,7 +111,9 @@ export async function assertValidClaimRequest(
+ 		data,
+ 		logger,
+ 		{ version: metadata.clientVersion },
+-		receipt.oprfRawReplacements
++		receipt.oprfRawReplacements,
++		// ZK path: TOPRF ranges are known, so bind them to the redaction regex
++		{ enforceOprfBinding: true }
+ 	)
+ 	if(newData !== data) {
+ 		logger.info({ newData }, 'updated claim info')
+@@ -128,7 +132,8 @@ export async function assertValidProviderTranscript<T extends ProviderClaimInfo>
+ 	info: T,
+ 	logger: Logger,
+ 	providerCtx: ProviderCtx,
+-	oprfRawReplacements?: OPRFRawReplacement[]
++	oprfRawReplacements?: OPRFRawReplacement[],
++	{ enforceOprfBinding = false }: { enforceOprfBinding?: boolean } = {}
+ ) {
+ 	const providerName = info.provider as ProviderName
+ 	const provider = providers[providerName]
+@@ -160,26 +165,70 @@ export async function assertValidProviderTranscript<T extends ProviderClaimInfo>
+ 
+ 	assertValidateProviderParams(providerName, params)
+ 
++	if(enforceOprfBinding) {
++		assertOprfPolicy(params, applData)
++	}
++
+ 	const rslt = await provider.assertValidProviderReceipt({
+ 		clientVersion: metadata.clientVersion,
+ 		receipt: applData,
+ 		params,
+ 		logger,
+-		ctx: providerCtx
++		ctx: providerCtx,
++		enforceOprfBinding,
+ 	})
+ 
+ 	ctx.providerHash = hashProviderParams(params)
+ 
++	// these keys are attestor-derived only -- never trust client-supplied values
++	delete ctx.extractedParameters
++	delete ctx.oprfNullifiers
++
+ 	const extractedParameters = rslt?.extractedParameters || {}
+ 	if(Object.keys(extractedParameters).length) {
+ 		ctx.extractedParameters = extractedParameters
+ 	}
+ 
++	// full (untruncated) OPRF outputs, keyed by the capture-group name of
++	// the hashed responseRedaction. Lives in the context, so it is covered
++	// by the claim identifier and therefore by the attestor signature.
++	const oprfNullifiers = rslt?.oprfNullifiers || {}
++	if(Object.keys(oprfNullifiers).length) {
++		ctx.oprfNullifiers = oprfNullifiers
++	}
++
+ 	info.context = canonicalStringify(ctx) ?? ''
+ 
+ 	return info
+ }
+ 
++/**
++ * Attestor-side OPRF policy (ZK path):
++ * - every hashed responseRedaction must use an allowed hash mode
++ *   (default: "oprf" only, see oprf-policy.ts)
++ * - if the client supplied TOPRF proofs, the params must declare at least
++ *   one hashed redaction (no "orphan" hashed ranges)
++ * Binding of each range to its regex capture group is provider specific
++ * and done in the provider's assertValidProviderReceipt.
++ */
++function assertOprfPolicy(params: any, applData: Transcript<Uint8Array>) {
++	const hashed = (params?.responseRedactions || [])
++		.filter((r: { hash?: string }) => !!r?.hash)
++	for(const r of hashed) {
++		assertOprfHashModeAllowed(r.hash)
++	}
++
++	const nRanges = applData
++		.reduce((acc, m) => acc + (m.oprfRanges?.length || 0), 0)
++	if(nRanges && !hashed.length) {
++		throw new AttestorError(
++			'ERROR_INVALID_CLAIM',
++			`transcript has ${nRanges} OPRF-hashed range(s) but params`
++			+ ' declare no hashed responseRedaction'
++		)
++	}
++}
++
+ /**
+  * Verify that the transcript provided by the client
+  * matches the transcript of the tunnel, the server
+@@ -318,6 +367,7 @@ export async function decryptTranscript(
+ 		let redacted = true
+ 		let plaintext: Uint8Array | undefined = undefined
+ 		let plaintextLength: number
++		let oprfRanges: VerifiedOprfRange[] | undefined
+ 
+ 		if(directReveal?.key?.length) {
+ 			const result = await decryptDirect(
+@@ -358,6 +408,17 @@ export async function decryptTranscript(
+ 				}
+ 			)
+ 			plaintext = result.redactedPlaintext
++			if(result.oprfRanges?.length) {
++				oprfRanges = result.oprfRanges
++			}
++
++			if(
++				result.oprfRawMarkers?.length
++				|| (zkReveal?.overshotOprfRawLength && pendingOprfRaw[i])
++			) {
++				// refuse before computing anything on the revealed plaintext
++				assertOprfHashModeAllowed('oprf-raw')
++			}
+ 
+ 			// Handle pending oprf-raw data from previous packet (cross-block)
+ 			const pendingForThis = pendingOprfRaw[i]
+@@ -483,6 +544,7 @@ export async function decryptTranscript(
+ 			message: plaintext,
+ 			recordHeader,
+ 			plaintextLength,
++			...(oprfRanges ? { oprfRanges } : {}),
+ 		})
+ 	}
+ }
+diff --git a/src/server/utils/oprf-policy.ts b/src/server/utils/oprf-policy.ts
+new file mode 100644
+index 0000000..2ac6b63
+--- /dev/null
++++ b/src/server/utils/oprf-policy.ts
+@@ -0,0 +1,30 @@
++import { getEnvVariable } from '#src/utils/env.ts'
++import { AttestorError } from '#src/utils/error.ts'
++
++/**
++ * Hash modes for `responseRedactions[].hash` that this attestor accepts.
++ *
++ * Default: only "oprf" (client-side TOPRF, the attestor never sees the
++ * plaintext). "oprf-raw" makes the client reveal the plaintext to the
++ * attestor, so it must be explicitly enabled with
++ * `ALLOWED_OPRF_HASH_MODES=oprf,oprf-raw`.
++ */
++export function getAllowedOprfHashModes() {
++	const raw = getEnvVariable('ALLOWED_OPRF_HASH_MODES')
++	if(!raw) {
++		return ['oprf']
++	}
++
++	return raw.split(',').map(s => s.trim()).filter(Boolean)
++}
++
++export function assertOprfHashModeAllowed(mode: string) {
++	const allowed = getAllowedOprfHashModes()
++	if(!allowed.includes(mode)) {
++		throw new AttestorError(
++			'ERROR_INVALID_CLAIM',
++			`hash mode "${mode}" is not allowed by this attestor`
++			+ ` (allowed: ${allowed.join(',') || 'none'})`
++		)
++	}
++}
+diff --git a/src/tests/oprf-binding.test.ts b/src/tests/oprf-binding.test.ts
+new file mode 100644
+index 0000000..2361e20
+--- /dev/null
++++ b/src/tests/oprf-binding.test.ts
+@@ -0,0 +1,121 @@
++import assert from 'node:assert'
++import { describe, it } from 'node:test'
++
++import { verifyOprfBinding } from '#src/providers/http/oprf-binding.ts'
++import type { Transcript } from '#src/types/index.ts'
++import { strToUint8Array } from '#src/utils/index.ts'
++
++// synthetic page; the "attestor view": revealed bytes as-is, redacted as '*',
++// hashed bytes as the (truncated) nullifier string
++const HEAD = 'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n'
++const REGEX = 'Cedula n (?<cedula>\\d{4,6})</p>'
++const NULLIFIER = new Uint8Array(32).fill(7)
++
++function view(body: string) {
++	return HEAD + body
++}
++
++function blocks(text: string, hashFrom: number, hashLen: number, split?: number): Transcript<Uint8Array> {
++	const bytes = strToUint8Array(text)
++	if(split === undefined) {
++		return [{
++			sender: 'server',
++			message: bytes,
++			oprfRanges: [{ fromIndex: hashFrom, length: hashLen, overshoot: 0, nullifier: NULLIFIER }]
++		}]
++	}
++
++	const first = hashFrom < split ? [{
++		fromIndex: hashFrom,
++		length: Math.min(hashLen, split - hashFrom),
++		overshoot: Math.max(0, hashFrom + hashLen - split),
++		nullifier: NULLIFIER
++	}] : []
++	return [
++		{ sender: 'server', message: bytes.slice(0, split), oprfRanges: first },
++		{ sender: 'server', message: bytes.slice(split) },
++	]
++}
++
++const run = (b: Transcript<Uint8Array>, regex = REGEX, hash = 'oprf') => verifyOprfBinding({
++	serverBlocks: b,
++	bodyStart: HEAD.length,
++	isChunked: false,
++	responseRedactions: [{ regex, hash }],
++})
++
++describe('OPRF range binding (attestor side)', () => {
++	// honest: "Cedula n XXXXX</p>" with the 5 digits hashed (shown as nullifier chars)
++	const honest = view('*****Cedula n F337D</p>*****')
++	const grpStart = HEAD.length + '*****Cedula n '.length
++
++	it('accepts the exact capture group and returns the full output', () => {
++		const out = run(blocks(honest, grpStart, 5))
++		assert.deepEqual(out, { cedula: '07'.repeat(32) })
++	})
++
++	it('accepts a range split across two records', () => {
++		const out = run(blocks(honest, grpStart, 5, grpStart + 2))
++		assert.deepEqual(out, { cedula: '07'.repeat(32) })
++	})
++
++	it('rejects shrink-start (first digit left redacted)', () => {
++		const v = view('*****Cedula n *F337</p>*****')
++		assert.throws(() => run(blocks(v, grpStart + 1, 4)), /OPRF binding/)
++	})
++
++	it('rejects shrink-end (last digit left redacted)', () => {
++		const v = view('*****Cedula n F337*</p>*****')
++		assert.throws(() => run(blocks(v, grpStart, 4)), /OPRF binding/)
++	})
++
++	it('rejects shift with an adjacent revealed digit', () => {
++		const v = view('*****Cedula n 5F337</p>*****')
++		assert.throws(() => run(blocks(v, grpStart + 1, 4)), /does not equal capture group/)
++	})
++
++	it('rejects a hashed range not bound to any redaction', () => {
++		const b = blocks(honest, grpStart, 5)
++		b[0].oprfRanges!.push({ fromIndex: 2, length: 1, overshoot: 0, nullifier: NULLIFIER })
++		assert.throws(() => run(b), /OPRF binding/)
++	})
++
++	it('rejects hashed redaction without any OPRF range', () => {
++		const b: Transcript<Uint8Array> = [{ sender: 'server', message: strToUint8Array(view('Cedula n 54321</p>')) }]
++		assert.throws(() => run(b), /no verified OPRF range/)
++	})
++
++	it('rejects regex match with redacted bytes outside the group', () => {
++		const v = view('*****Cedula n F337D</p>*****')
++		assert.throws(
++			() => run(blocks(v, grpStart, 5), '.{2}Cedula n (?<cedula>\\d{5})</p>'),
++			/redacted bytes outside the hashed group/
++		)
++	})
++
++	it('accepts a literal capture group (filled with the literal)', () => {
++		const v = view('**user (?)ABCDEFG**')
++		const from = HEAD.length + '**user (?)'.length
++		const out = run(blocks(v, from, 7), 'user \\(\\?\\)(?<u>adhiraj)')
++		assert.deepEqual(out, { u: '07'.repeat(32) })
++	})
++
++	it('rejects a shifted range on a literal capture group', () => {
++		const v = view('**user (?)aBCDEFG**')
++		const from = HEAD.length + '**user (?)'.length
++		assert.throws(() => run(blocks(v, from + 1, 6), 'user \\(\\?\\)(?<u>adhiraj)'), /OPRF binding/)
++	})
++
++	it('accepts a group rewritten to the truncated OPRF text (updateParametersFromOprfData)', () => {
++		const v = view('**user Ab+9x**')
++		const from = HEAD.length + '**user '.length
++		const out = run(blocks(v, from, 5), 'user (?<u>Ab+9x)')
++		assert.deepEqual(out, { u: '07'.repeat(32) })
++	})
++
++	it('rejects a rewritten group when the range is shifted', () => {
++		const v = view('**user Ab+9x**')
++		const from = HEAD.length + '**user '.length
++		assert.throws(() => run(blocks(v, from + 1, 4), 'user (?<u>Ab+9x)'), /OPRF binding/)
++	})
++})
+diff --git a/src/types/general.ts b/src/types/general.ts
+index a070381..d36260d 100644
+--- a/src/types/general.ts
++++ b/src/types/general.ts
+@@ -61,6 +61,26 @@ export type IDecryptedTranscriptMessage = {
+ 	message: Uint8Array
+ 	plaintextLength: number
+ 	recordHeader: Uint8Array
++	/**
++	 * Byte ranges of this message whose plaintext was replaced by a
++	 * ZK-verified TOPRF output (client-side "oprf" hashing).
++	 * Positions are relative to the start of `message`.
++	 */
++	oprfRanges?: VerifiedOprfRange[]
++}
++
++export type VerifiedOprfRange = {
++	/** start of the hashed bytes inside this message */
++	fromIndex: number
++	/** number of hashed bytes inside this message */
++	length: number
++	/**
++	 * number of hashed bytes that continue at the start of the
++	 * next message from the same sender (cross-record TOPRF)
++	 */
++	overshoot: number
++	/** full, untruncated OPRF output verified by the TOPRF proof */
++	nullifier: Uint8Array
+ }
+ 
+ export type IDecryptedTranscript = {
+diff --git a/src/types/providers.ts b/src/types/providers.ts
+index 441614b..ffd5b5b 100644
+--- a/src/types/providers.ts
++++ b/src/types/providers.ts
+@@ -52,6 +52,11 @@ type AssertValidProviderReceipt<P> = {
+   params: P
+   logger: Logger
+   ctx: ProviderCtx
++  /**
++   * attestor side (ZK path): require every OPRF-hashed range in the
++   * receipt to be exactly the capture group of a hashed redaction regex
++   */
++  enforceOprfBinding?: boolean
+ }
+ 
+ /**
+@@ -144,7 +149,11 @@ export interface Provider<
+    * */
+   assertValidProviderReceipt(
+     opts: AssertValidProviderReceipt<Params>
+-  ): Awaitable<{ extractedParameters: { [key: string]: string } } | undefined>
++  ): Awaitable<{
++    extractedParameters: { [key: string]: string }
++    /** full OPRF outputs (lowercase hex), keyed by capture-group name */
++    oprfNullifiers?: { [key: string]: string }
++  } | undefined>
+ }
+ 
+ export type ProofGenerationStep =
+diff --git a/src/types/tunnel.ts b/src/types/tunnel.ts
+index a737973..ba03fa2 100644
+--- a/src/types/tunnel.ts
++++ b/src/types/tunnel.ts
+@@ -1,4 +1,5 @@
+ import type { CreateTunnelRequest } from '#src/proto/api.ts'
++import type { VerifiedOprfRange } from '#src/types/general.ts'
+ 
+ export type MakeTunnelBaseOpts<O> = O & {
+ 	onClose?(err?: Error): void
+@@ -17,6 +18,8 @@ export type MakeTunnelFn<O, E = {}> = (opts: MakeTunnelBaseOpts<O>) => (
+ export type Transcript<T> = {
+ 	sender: 'client' | 'server'
+ 	message: T
++	/** ZK-verified TOPRF ranges (attestor side only), see VerifiedOprfRange */
++	oprfRanges?: VerifiedOprfRange[]
+ }[]
+ 
+ export type TCPSocketProperties = {
+diff --git a/src/utils/generics.ts b/src/utils/generics.ts
+index 72589ab..68f4096 100644
+--- a/src/utils/generics.ts
++++ b/src/utils/generics.ts
+@@ -290,7 +290,18 @@ export function extractApplicationDataFromTranscript(
+ 	{ transcript, tlsVersion }: IDecryptedTranscript,
+ ) {
+ 	const msgs: Transcript<Uint8Array> = []
++	// a TOPRF range that overshoots into the next record of the same sender
++	// must have that next record kept as application data (contiguity)
++	const overshootPending = { client: false, server: false }
+ 	for(const m of transcript) {
++		const pending = overshootPending[m.sender]
++		overshootPending[m.sender] = !!m.oprfRanges?.some(r => r.overshoot > 0)
++		const assertNoOprf = () => {
++			if(pending || m.oprfRanges?.length) {
++				throw new Error('OPRF range in/overshooting into a non application-data record')
++			}
++		}
++
+ 		let message: Uint8Array
+ 		// redacted msgs but with a valid packet header
+ 		// can be considered application data messages
+@@ -309,6 +320,7 @@ export function extractApplicationDataFromTranscript(
+ 		} else if(tlsVersion === 'TLS1_3') {
+ 			const contentType = m.message[m.message.length - 1]
+ 			if(contentType !== CONTENT_TYPE_MAP['APPLICATION_DATA']) {
++				assertNoOprf()
+ 				continue
+ 			}
+ 
+@@ -316,10 +328,15 @@ export function extractApplicationDataFromTranscript(
+ 		} else if(m.recordHeader[0] === PACKET_TYPE.WRAPPED_RECORD) {
+ 			message = m.message
+ 		} else {
++			assertNoOprf()
+ 			continue
+ 		}
+ 
+-		msgs.push({ message, sender: m.sender })
++		msgs.push({
++			message,
++			sender: m.sender,
++			...(m.oprfRanges?.length ? { oprfRanges: m.oprfRanges } : {}),
++		})
+ 	}
+ 
+ 	return msgs
+diff --git a/src/utils/zk.ts b/src/utils/zk.ts
+index 5a2b4e2..30773fe 100644
+--- a/src/utils/zk.ts
++++ b/src/utils/zk.ts
+@@ -44,6 +44,7 @@ import type {
+ 	OPRFOperators,
+ 	PrepareZKProofsBaseOpts,
+ 	TOPRFProofParams,
++	VerifiedOprfRange,
+ 	ZKOperators,
+ 	ZKRevealInfo
+ } from '#src/types/index.ts'
+@@ -506,6 +507,13 @@ export async function verifyZkPacket(
+ 		realRedactedPlaintext.set(set, startIdx)
+ 	}
+ 
++	// positions (in this record's plaintext) that hold a verified TOPRF
++	// output, plus the full untruncated output. The caller (attestor) must
++	// bind these ranges to the claimed redaction regex -- the ZK proof only
++	// shows *some* bytes were hashed, not *which* bytes the params intended.
++	const oprfRanges: VerifiedOprfRange[] = replacements
++		.map(({ range }) => range)
++
+ 	/**
+ 	 * to verify if the user has given us the correct redacted plaintext,
+ 	 * and isn't providing plaintext that they haven't proven they have
+@@ -517,7 +525,7 @@ export async function verifyZkPacket(
+ 		realRedactedPlaintext.set(toprfOvershotNullifier)
+ 	}
+ 
+-	return { redactedPlaintext: realRedactedPlaintext, oprfRawMarkers }
++	return { redactedPlaintext: realRedactedPlaintext, oprfRawMarkers, oprfRanges }
+ 
+ 	async function verifyZkProofPacket(
+ 		{
+@@ -673,11 +681,19 @@ export async function verifyZkPacket(
+ 
+ 		logger?.debug({ locations }, 'verified TOPRF proof')
+ 
++		const range: VerifiedOprfRange = {
++			fromIndex: locations[0].pos + startIdx,
++			length: locations[0].len,
++			overshoot: overshoot > 0 ? overshoot : 0,
++			nullifier: new Uint8Array(nullifier),
++		}
++
+ 		return {
+ 			set: strToUint8Array(
+ 				nulliferStr.slice(0, locations[0].len)
+ 			),
+ 			startIdx: locations[0].pos + startIdx,
++			range,
+ 		}
+ 	}
+ 
+-- 
+2.47.3
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?Q?F=C3=B3rum_Dent=C3=A1ria?= <verificador@forum-dentaria.invalid>
+Date: Sun, 1 Nov 2026 20:33:56 +0000
+Subject: [PATCH 2/4] fd-security: toprf handler tolerates direct in-process
+ calls without a client
+
+The WS server always passes the calling socket; zk.test.ts calls the handler
+directly. Auth/rate limit apply whenever a client socket is present.
+
+---
+ src/server/handlers/toprf.ts | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/server/handlers/toprf.ts b/src/server/handlers/toprf.ts
+index cded580..8e86597 100644
+--- a/src/server/handlers/toprf.ts
++++ b/src/server/handlers/toprf.ts
+@@ -22,7 +22,11 @@ export const toprf: RPCHandler<'toprf'> = async(
+ 	{ maskedData, engine },
+ 	{ logger, client }
+ ) => {
+-	assertToprfAllowed(client)
++	// the WS server always passes the calling socket (server/socket.ts);
++	// a missing client means a direct in-process call (e.g. unit tests)
++	if(client) {
++		assertToprfAllowed(client)
++	}
+ 
+ 	const PRIVATE_KEY_STR = getEnvVariable('TOPRF_SHARE_PRIVATE_KEY')
+ 	const PUBLIC_KEY_STR = getEnvVariable('TOPRF_SHARE_PUBLIC_KEY')
+-- 
+2.47.3
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?Q?F=C3=B3rum_Dent=C3=A1ria?= <verificador@forum-dentaria.invalid>
+Date: Mon, 2 Nov 2026 10:17:46 +0000
+Subject: [PATCH 3/4] fd-security: tunnel host allowlist, loopback bind,
+ optional browser RPC, forum TOPRF tickets
+
+ATTESTOR_ALLOWED_TUNNEL_HOSTS (host[:port], default port 443) restricts TLS tunnel targets
+(also neutralises SSRF-style address tricks from the vulnerable ip-address dependency);
+ATTESTOR_BIND_HOST; DISABLE_BROWSER_RPC=1; FD_TOPRF_TICKET_SECRET enables forum-issued
+per-challenge HMAC tickets (fdt1:...) as TOPRF auth, capped at TOPRF_TICKET_MAX_CALLS per ticket.
+
+---
+ src/server/create-server.ts           |  6 +++--
+ src/server/handlers/toprf.ts          | 20 ++++++++++++++
+ src/server/tunnels/make-tcp-tunnel.ts | 10 +++++++
+ src/utils/auth.ts                     | 38 ++++++++++++++++++++++++++-
+ 4 files changed, 71 insertions(+), 3 deletions(-)
+
+diff --git a/src/server/create-server.ts b/src/server/create-server.ts
+index e0f3188..9e8a321 100644
+--- a/src/server/create-server.ts
++++ b/src/server/create-server.ts
+@@ -61,7 +61,8 @@ export async function createServer(port = PORT) {
+ 		}
+ 
+ 		// simple way to serve files at the browser RPC path
+-		if(!url.pathname?.startsWith(BROWSER_RPC_PATHNAME)) {
++		// (fd-security: DISABLE_BROWSER_RPC=1 removes this static file surface)
++		if(!url.pathname?.startsWith(BROWSER_RPC_PATHNAME) || getEnvVariable('DISABLE_BROWSER_RPC') === '1') {
+ 			res.statusCode = 404
+ 			res.end('Not found')
+ 			return
+@@ -80,7 +81,8 @@ export async function createServer(port = PORT) {
+ 	})
+ 
+ 	// wait for us to start listening
+-	http.listen(port)
++	// fd-security: ATTESTOR_BIND_HOST (e.g. 127.0.0.1 behind a reverse proxy)
++	http.listen(port, getEnvVariable('ATTESTOR_BIND_HOST') || undefined)
+ 	await new Promise<void>((resolve, reject) => {
+ 		http.once('listening', () => resolve())
+ 		http.once('error', reject)
+diff --git a/src/server/handlers/toprf.ts b/src/server/handlers/toprf.ts
+index 8e86597..90aa14e 100644
+--- a/src/server/handlers/toprf.ts
++++ b/src/server/handlers/toprf.ts
+@@ -46,6 +46,7 @@ export const toprf: RPCHandler<'toprf'> = async(
+ 
+ const perConnection = new WeakMap<object, number[]>()
+ const perUser = new Map<string, number[]>()
++const ticketUses = new Map<string, number>()
+ 
+ function assertToprfAllowed(client: IAttestorServerSocket) {
+ 	const auth = client.metadata?.auth?.data
+@@ -77,6 +78,25 @@ function assertToprfAllowed(client: IAttestorServerSocket) {
+ 	const windowMs = 1000 * +(getEnvVariable('TOPRF_RATE_LIMIT_WINDOW_S') || 60)
+ 	const now = Date.now()
+ 
++	// fd-security: a forum ticket allows only a few evaluations over its whole life
++	if(auth?.id?.startsWith('fdt1:')) {
++		const cap = +(getEnvVariable('TOPRF_TICKET_MAX_CALLS') || 3)
++		const used = ticketUses.get(auth.id) || 0
++		if(used >= cap) {
++			throw new AttestorError('ERROR_BAD_REQUEST', `toprf ticket exhausted (${cap} calls)`)
++		}
++
++		ticketUses.set(auth.id, used + 1)
++		if(ticketUses.size > 50_000) {
++			const nowS = unixTimestampSeconds()
++			for(const k of ticketUses.keys()) {
++				if(+k.split(':')[2] < nowS) {
++					ticketUses.delete(k)
++				}
++			}
++		}
++	}
++
+ 	hit(perConnection.get(client) || [], arr => perConnection.set(client, arr), 'connection')
+ 	if(auth?.id) {
+ 		hit(perUser.get(auth.id) || [], arr => perUser.set(auth.id, arr), 'user')
+diff --git a/src/server/tunnels/make-tcp-tunnel.ts b/src/server/tunnels/make-tcp-tunnel.ts
+index 6a8f07d..7aaf3e3 100644
+--- a/src/server/tunnels/make-tcp-tunnel.ts
++++ b/src/server/tunnels/make-tcp-tunnel.ts
+@@ -48,6 +48,16 @@ export const makeTcpTunnel: MakeTunnelFn<ExtraOpts, TCPSocketProperties> = async
+ 	logger,
+ 	...opts
+ }) => {
++	// fd-security: optional allowlist of tunnel targets, e.g. "www.omd.pt" (= port 443) or
++	// "host:port". Also neutralises SSRF-style address tricks: only these names are dialled.
++	const allowed = getEnvVariable('ATTESTOR_ALLOWED_TUNNEL_HOSTS')
++		?.split(',').map(h => h.trim().toLowerCase()).filter(Boolean)
++		.map(h => (h.includes(':') ? h : h + ':443'))
++	const target = `${String(opts.host).toLowerCase()}:${opts.port}`
++	if(allowed && (!allowed.includes(target) || opts.geoLocation || opts.proxySessionId)) {
++		throw new AttestorError('ERROR_BAD_REQUEST', 'tunnel target not allowed by this attestor')
++	}
++
+ 	const transcript: TCPSocketProperties['transcript'] = []
+ 	const socket = await connectTcp({ ...opts, logger })
+ 
+diff --git a/src/utils/auth.ts b/src/utils/auth.ts
+index 455e9cb..fc85848 100644
+--- a/src/utils/auth.ts
++++ b/src/utils/auth.ts
+@@ -1,3 +1,5 @@
++import { createHmac, timingSafeEqual } from 'node:crypto'
++
+ import { getBytes } from 'ethers'
+ 
+ import { DEFAULT_AUTH_EXPIRY_S } from '#src/config/index.ts'
+@@ -42,6 +44,13 @@ export async function assertValidAuthRequest(
+ 		)
+ 	}
+ 
++	// fd-security: forum-issued per-challenge ticket (HMAC, FD_TOPRF_TICKET_SECRET) instead
++	// of a signature, so the public verifier app needs no embedded signing key.
++	if(data.id?.startsWith('fdt1:')) {
++		assertValidTicket(data)
++		return
++	}
++
+ 	if(data.expiresAt < unixTimestampSeconds()) {
+ 		throw new AttestorError(
+ 			'ERROR_AUTHENTICATION_FAILED',
+@@ -89,4 +98,31 @@ export async function createAuthRequest(
+ 	}
+ 
+ 	return request
+-}
+\ No newline at end of file
++}
++/** fd-security: "fdt1:<challenge 32 hex>:<exp unix s>:<hmac-sha256 hex>" issued by the forum. */
++export function assertValidTicket(data: { id: string, expiresAt: number }) {
++	const secret = getEnvVariable('FD_TOPRF_TICKET_SECRET')
++	const m = /^fdt1:([0-9a-f]{32}):(\d{1,12}):([0-9a-f]{64})$/.exec(data.id)
++	const fail = (why: string) => {
++		throw new AttestorError('ERROR_AUTHENTICATION_FAILED', 'invalid ticket: ' + why)
++	}
++	if(!secret || !/^[0-9a-f]{64}$/.test(secret)) {
++		fail('tickets not enabled')
++	}
++
++	if(!m) {
++		fail('format')
++	}
++
++	const exp = Number(m![2])
++	const now = unixTimestampSeconds()
++	if(exp < now || exp > now + 900 || data.expiresAt > exp) {
++		fail('expired or too long')
++	}
++
++	const want = createHmac('sha256', Buffer.from(secret!, 'hex'))
++		.update(`fd-toprf-ticket-v1\0${m![1]}\0${exp}`).digest()
++	if(!timingSafeEqual(want, Buffer.from(m![3], 'hex'))) {
++		fail('mac')
++	}
++}
+-- 
+2.47.3
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?Q?F=C3=B3rum_Dent=C3=A1ria?= <verificador@forum-dentaria.invalid>
+Date: Mon, 2 Nov 2026 12:47:54 +0000
+Subject: [PATCH 4/4] fd-security: reveal-to-attestor keyed nullifiers
+ (FD_NULLIFIER_KEY), toprf disabled in that mode
+
+Extracted parameters named in FD_NULLIFIER_PARAMS (default cedula) are replaced by
+HMAC-SHA256(FD_NULLIFIER_KEY, 'fd-nullifier-v1\0'+name+'\0'+value) before signing; the
+plaintext value is never signed, logged or echoed in errors. With the key set the toprf
+RPC refuses every call, so no OPRF oracle exists.
+---
+ src/server/handlers/toprf.ts                  |  5 ++
+ .../utils/assert-valid-claim-request.ts       |  4 +-
+ src/server/utils/fd-nullifier.ts              | 63 +++++++++++++++++++
+ 3 files changed, 71 insertions(+), 1 deletion(-)
+ create mode 100644 src/server/utils/fd-nullifier.ts
+
+diff --git a/src/server/handlers/toprf.ts b/src/server/handlers/toprf.ts
+index 90aa14e..f86173b 100644
+--- a/src/server/handlers/toprf.ts
++++ b/src/server/handlers/toprf.ts
+@@ -24,6 +24,11 @@ export const toprf: RPCHandler<'toprf'> = async(
+ ) => {
+ 	// the WS server always passes the calling socket (server/socket.ts);
+ 	// a missing client means a direct in-process call (e.g. unit tests)
++	// fd-security: in reveal-to-attestor mode the OPRF oracle must not exist at all
++	if(getEnvVariable('FD_NULLIFIER_KEY')) {
++		throw new AttestorError('ERROR_BAD_REQUEST', 'toprf is disabled on this attestor')
++	}
++
+ 	if(client) {
+ 		assertToprfAllowed(client)
+ 	}
+diff --git a/src/server/utils/assert-valid-claim-request.ts b/src/server/utils/assert-valid-claim-request.ts
+index 0fd4386..ec9fe29 100644
+--- a/src/server/utils/assert-valid-claim-request.ts
++++ b/src/server/utils/assert-valid-claim-request.ts
+@@ -12,6 +12,7 @@ import { providers } from '#src/providers/index.ts'
+ import { niceParseJsonObject } from '#src/server/utils/generics.ts'
+ import { assertOprfHashModeAllowed } from '#src/server/utils/oprf-policy.ts'
+ import { computeOPRFRaw } from '#src/server/utils/oprf-raw.ts'
++import { applyFdNullifiers } from '#src/server/utils/fd-nullifier.ts'
+ import { processHandshake } from '#src/server/utils/process-handshake.ts'
+ import { assertValidateProviderParams } from '#src/server/utils/validation.ts'
+ import type {
+@@ -184,7 +185,8 @@ export async function assertValidProviderTranscript<T extends ProviderClaimInfo>
+ 	delete ctx.extractedParameters
+ 	delete ctx.oprfNullifiers
+ 
+-	const extractedParameters = rslt?.extractedParameters || {}
++	// FD: replace revealed values by keyed nullifiers before anything is signed
++	const extractedParameters = applyFdNullifiers(rslt?.extractedParameters || {})
+ 	if(Object.keys(extractedParameters).length) {
+ 		ctx.extractedParameters = extractedParameters
+ 	}
+diff --git a/src/server/utils/fd-nullifier.ts b/src/server/utils/fd-nullifier.ts
+new file mode 100644
+index 0000000..d2340bb
+--- /dev/null
++++ b/src/server/utils/fd-nullifier.ts
+@@ -0,0 +1,63 @@
++import { createHmac } from 'crypto'
++
++import { getEnvVariable } from '#src/utils/env.ts'
++import { AttestorError } from '#src/utils/error.ts'
++
++/**
++ * Fórum Dentária "reveal-to-attestor" nullifiers.
++ *
++ * When FD_NULLIFIER_KEY (32 bytes, hex) is set, every extracted parameter named
++ * in FD_NULLIFIER_PARAMS (default "cedula") is replaced, before the claim is
++ * signed, by HMAC-SHA256(key, "fd-nullifier-v1\0" + name + "\0" + value) in hex.
++ * The plaintext value is seen only by this attestor, never signed, never logged
++ * and never sent to the relying party. Whoever runs the relying party (the forum)
++ * does not hold the key and therefore cannot map a stored nullifier back to a
++ * value, nor test a guessed value: computing a nullifier requires presenting a
++ * real TLS session with the target server to this attestor.
++ */
++const VALUE_RE = /^[0-9]{1,12}$/
++
++function getConfig() {
++	const key = getEnvVariable('FD_NULLIFIER_KEY')
++	if(!key) {
++		return undefined
++	}
++
++	if(!/^[0-9a-f]{64}$/.test(key)) {
++		throw new AttestorError('ERROR_INTERNAL', 'FD_NULLIFIER_KEY must be 64 lowercase hex chars')
++	}
++
++	const names = (getEnvVariable('FD_NULLIFIER_PARAMS') || 'cedula')
++		.split(',').map(s => s.trim()).filter(Boolean)
++	return { key: Buffer.from(key, 'hex'), names }
++}
++
++export function fdNullifier(key: Uint8Array, name: string, value: string) {
++	return createHmac('sha256', key)
++		.update(`fd-nullifier-v1\0${name}\0${value}`)
++		.digest('hex')
++}
++
++export function applyFdNullifiers(extracted: { [k: string]: string }) {
++	const cfg = getConfig()
++	if(!cfg) {
++		return extracted
++	}
++
++	const out = { ...extracted }
++	for(const name of cfg.names) {
++		if(!(name in out)) {
++			continue
++		}
++
++		const value = out[name]
++		if(typeof value !== 'string' || !VALUE_RE.test(value)) {
++			// fixed message: never echo the value
++			throw new AttestorError('ERROR_INVALID_CLAIM', `parameter "${name}" has an unexpected format`)
++		}
++
++		out[name] = fdNullifier(cfg.key, name, value)
++	}
++
++	return out
++}
+-- 
+2.47.3
+

@@ -1,0 +1,7 @@
+{
+ "_comment": "Pinned from the owner's sanitized markup probe v5 (2026-11-03). matchRegex runs on UTF-8 text; redactionRegex on the byte string (UTF-8 bytes as \\u00XX). Only the first match is revealed, so the class names and the separator sibling are pinned to stop member-typed text imitating the label. url = the page that holds the cédula line WITHOUT a redirect (the proof does not follow redirects); /conta/ redirects there when logged in. startUrl = where the remote browser opens (login).",
+ "startUrl": "https://www.omd.pt/conta/",
+ "url": "https://www.omd.pt/conta/resumo/",
+ "matchRegex": "<span class=\"d-none d-md-inline-block separator\">[^<]{1,16}</span>\\s*<span class=\"d-block d-md-inline-block\">Cédula profissional nº (?<cedula>\\d{1,6})</span>\\s*</div>",
+ "redactionRegex": "<span class=\"d-none d-md-inline-block separator\">[^<]{1,16}</span>\\s*<span class=\"d-block d-md-inline-block\">C\\u00c3\\u00a9dula profissional n\\u00c2\\u00ba (?<cedula>\\d{1,6})</span>\\s*</div>"
+}
